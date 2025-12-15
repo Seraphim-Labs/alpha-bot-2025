@@ -1,0 +1,332 @@
+"""
+AlphaBot - Automated Fuel Farming
+Target: Alpha Wars (Browser Game)
+Platform: Windows (VM Compatible)
+"""
+
+import sys
+import os
+import time
+import datetime
+import ctypes
+import logging
+import uuid
+from pathlib import Path
+from time import sleep
+
+# --- DEPENDENCY CHECK ---
+try:
+    import pyautogui
+    import numpy as np
+    from PIL import Image, ImageStat
+    
+    # Image Processing
+    from skimage import io, color, transform
+    from skimage.feature import match_template, canny
+    from skimage.filters import threshold_otsu
+    from skimage.transform import probabilistic_hough_line
+    from scipy.spatial import ConvexHull, QhullError
+except ImportError as e:
+    print(f"Missing Library: {e}")
+    print("Please run: pip install pyautogui numpy scikit-image scipy pillow")
+    sys.exit(1)
+
+# --- WINDOWS SETTINGS ---
+# Fixes mouse accuracy on screens with 125% or 150% zoom
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    pass
+
+pyautogui.FAILSAFE = True  # Drag mouse to top-left corner to STOP
+pyautogui.PAUSE = 0.1
+
+# --- CONFIGURATION ---
+class Config:
+    # Game Settings
+    PRODUCTION_TIME = 61  # Seconds (60s + 1s buffer)
+    
+    # Paths
+    BASE = Path(__file__).parent.absolute()
+    TEMPLATES = BASE / "templates"
+    CAPTCHA_DEBUG = BASE / "debug_captures"
+    LOG_FILE = BASE / "alphabot.log"
+
+    @staticmethod
+    def setup_folders():
+        Config.CAPTCHA_DEBUG.mkdir(exist_ok=True)
+        if not Config.TEMPLATES.exists():
+            print(f"[ERROR] 'templates' folder not found at: {Config.TEMPLATES}")
+            print("Please create it and add 'fuelstation.png'.")
+            sys.exit(1)
+
+# --- LOGGING ---
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    handlers=[
+        logging.FileHandler(str(Config.LOG_FILE)),
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+logger = logging.getLogger("AlphaBot")
+
+# --- UTILITIES ---
+
+class Screen:
+    """Handles screen interactions safely."""
+    
+    @staticmethod
+    def capture(region=None):
+        """
+        Captures the screen or a specific region.
+        Automatically fixes coordinates if they go off-screen.
+        """
+        try:
+            if region:
+                # Clamp coordinates to ensure they are on-screen
+                sw, sh = pyautogui.size()
+                x, y, w, h = region
+                
+                cx = max(0, min(sw - 1, int(x)))
+                cy = max(0, min(sh - 1, int(y)))
+                cw = max(1, min(sw - cx, int(w)))
+                ch = max(1, min(sh - cy, int(h)))
+                
+                valid_region = (cx, cy, cw, ch)
+            else:
+                valid_region = None # Full screen
+
+            img = pyautogui.screenshot(region=valid_region)
+            
+            # Check for frozen/black screen (Common VM issue)
+            if valid_region is None or (valid_region[2] > 200 and valid_region[3] > 200):
+                stat = ImageStat.Stat(img)
+                if max(stat.stddev) < 5.0:
+                    logger.warning("Screen appears black or frozen. Waiting...")
+                    sleep(2)
+            
+            # Return image and the ACTUAL region used (in case it was clamped)
+            return img, valid_region if valid_region else (0,0,img.width,img.height)
+
+        except OSError:
+            logger.error("Screen capture failed (Locked/Minimized?). Retrying...")
+            sleep(2)
+            return None, None
+
+    @staticmethod
+    def save_debug(img, prefix="cap"):
+        """Saves images for debugging if something goes wrong."""
+        ts = datetime.datetime.now().strftime("%H%M%S")
+        name = f"{prefix}_{ts}.png"
+        try:
+            img.save(Config.CAPTCHA_DEBUG / name)
+        except Exception:
+            pass
+        return Config.CAPTCHA_DEBUG / name
+
+class Vision:
+    """Finds images inside other images."""
+    
+    @staticmethod
+    def find_template(screen_img, template_name):
+        """
+        Scans the screen for a template (e.g., fuelstation.png).
+        Uses multi-scale search to handle different zoom levels.
+        """
+        screen_gray = color.rgb2gray(np.array(screen_img.convert('RGB')))
+        
+        tmpl_path = Config.TEMPLATES / template_name
+        if not tmpl_path.exists():
+            logger.error(f"Template missing: {template_name}")
+            return None
+            
+        tmpl_gray = io.imread(str(tmpl_path), as_gray=True)
+        
+        # Search at 90%, 100%, and 110% scale
+        best_val = 0
+        best_loc = None
+        
+        for scale in [1.0, 0.9, 1.1]:
+            try:
+                t_scaled = transform.rescale(tmpl_gray, scale, anti_aliasing=True)
+                
+                # Skip if template is bigger than screen
+                if t_scaled.shape[0] > screen_gray.shape[0] or t_scaled.shape[1] > screen_gray.shape[1]:
+                    continue
+                    
+                res = match_template(screen_gray, t_scaled)
+                val = np.max(res)
+                
+                if val > best_val:
+                    best_val = val
+                    if val > 0.8: # 80% confidence threshold
+                        ij = np.unravel_index(np.argmax(res), res.shape)
+                        # Calculate center point
+                        cy = ij[0] + (t_scaled.shape[0] // 2)
+                        cx = ij[1] + (t_scaled.shape[1] // 2)
+                        best_loc = (cx, cy)
+            except Exception:
+                continue
+                
+        if best_loc:
+            logger.info(f"Found {template_name} (Confidence: {best_val:.2f})")
+            return best_loc
+        return None
+
+class GeometrySolver:
+    """The brain: Solves the geometric captcha."""
+    
+    @staticmethod
+    def solve(image_path, bg_path):
+        """
+        Identifies the rectangle/tetragon using Line Detection.
+        Returns the (x, y) offset to click.
+        """
+        try:
+            img = io.imread(str(image_path), as_gray=True)
+            
+            # 1. Remove Background (if available) to highlight shapes
+            if bg_path:
+                bg = io.imread(str(bg_path), as_gray=True)
+                if img.shape == bg.shape:
+                    img = np.abs(img - bg)
+
+            # 2. Enhance Image (Thresholding)
+            try:
+                thresh = threshold_otsu(img)
+                binary = img > thresh
+                processed = img * binary
+            except ValueError:
+                processed = img # Fallback for low contrast
+
+            # 3. Detect Lines (Hough Transform)
+            edges = canny(processed, sigma=2.0)
+            lines = probabilistic_hough_line(edges, threshold=10, line_length=8, line_gap=4)
+            
+            if not lines:
+                return None
+
+            # 4. Find Geometric Center
+            # We collect all points from the detected lines
+            points = []
+            for p0, p1 in lines:
+                points.append(p0)
+                points.append(p1)
+            
+            pts = np.array(points)
+            if len(pts) < 3:
+                return None
+            
+            # Use Convex Hull to find the center of the shape
+            try:
+                hull = ConvexHull(pts)
+                cx = np.mean(pts[hull.vertices, 0])
+                cy = np.mean(pts[hull.vertices, 1])
+                return (cx, cy)
+            except QhullError:
+                # Fallback: simple average
+                return np.mean(pts, axis=0)
+
+        except Exception as e:
+            logger.error(f"Solver error: {e}")
+            return None
+
+# --- MAIN BOT LOGIC ---
+
+class AlphaBot:
+    def __init__(self):
+        Config.setup_folders()
+        self.anchor_pos = None
+
+    def locate_fuel_station(self):
+        """Finds the Fuel Station on screen."""
+        logger.info("Looking for Fuel Station...")
+        screen, _ = Screen.capture()
+        if screen is None: return False
+
+        pos = Vision.find_template(screen, "fuelstation.png")
+        if pos:
+            self.anchor_pos = pos
+            return True
+        return False
+
+    def run(self):
+        print("--- AlphaBot Started ---")
+        print("Press Ctrl+C to stop.")
+        print("Searching for game window...")
+
+        # Initial Search
+        while not self.locate_fuel_station():
+            time.sleep(2)
+            print("Fuel Station not found. Ensure game is visible.")
+
+        logger.info(f"Locked on Fuel Station at: {self.anchor_pos}")
+        
+        fails = 0
+        while True:
+            try:
+                # 1. Define Area
+                # Based on the game's layout, the captcha appears near the button.
+                # Center -> Offset(-50, +5), Size(170, 60)
+                ax, ay = int(self.anchor_pos[0]), int(self.anchor_pos[1])
+                
+                req_x, req_y = ax - 50, ay + 5
+                req_w, req_h = 170, 60
+                
+                # 2. Capture Background (Before clicking)
+                bg_img, bg_rect = Screen.capture((req_x, req_y, req_w, req_h))
+                if bg_img is None: continue
+                
+                bg_path = Screen.save_debug(bg_img, "bg")
+
+                # 3. Click Fuel Station
+                pyautogui.moveTo(ax, ay, duration=0.2)
+                pyautogui.click()
+                sleep(1.0) # Wait for captcha popup animation
+                
+                # 4. Capture Captcha
+                cap_img, cap_rect = Screen.capture((req_x, req_y, req_w, req_h))
+                cap_path = Screen.save_debug(cap_img, "cap")
+
+                # 5. Solve Geometry
+                solution = GeometrySolver.solve(cap_path, bg_path)
+                
+                if solution:
+                    dx, dy = solution
+                    # Calculate click target relative to the captured region
+                    target_x = cap_rect[0] + dx
+                    target_y = cap_rect[1] + dy
+                    
+                    logger.info(f"Target found. Clicking ({int(target_x)}, {int(target_y)})")
+                    pyautogui.moveTo(target_x, target_y, duration=0.2)
+                    pyautogui.click()
+                    fails = 0
+                else:
+                    logger.warning("No geometric shape found. Retrying next cycle.")
+                    fails += 1
+                    # Jiggle mouse to prevent AFK
+                    pyautogui.moveRel(10, 0)
+                    
+                    if fails > 3:
+                        logger.warning("Lost track. Re-scanning for Fuel Station...")
+                        if self.locate_fuel_station():
+                            fails = 0
+                
+                # 6. Wait for production
+                logger.info(f"Production started. Waiting {Config.PRODUCTION_TIME}s...")
+                sleep(Config.PRODUCTION_TIME)
+
+            except pyautogui.FailSafeException:
+                logger.warning("FailSafe Triggered (Mouse in corner). Exiting.")
+                sys.exit(0)
+            except Exception as e:
+                logger.error(f"Error in loop: {e}")
+                sleep(5)
+
+if __name__ == "__main__":
+    bot = AlphaBot()
+    try:
+        bot.run()
+    except KeyboardInterrupt:
+        print("\nStopped.")
